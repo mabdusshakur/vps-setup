@@ -4,8 +4,8 @@
 # VPS FULL STACK SETUP SCRIPT
 # Ubuntu 24.04 LTS
 # Installs: PHP, Node.js, Python, MySQL, Redis, Nginx, Supervisor,
-# PM2, Docker, Netdata, phpMyAdmin, Webmin, UFW Firewall,
-# SSL (Certbot), and web-based GUI tools
+# PM2, Docker, Netdata, phpMyAdmin, UFW Firewall,
+# SSL (Certbot), and optional web-based GUI tools
 # =============================================================================
 
 set -euo pipefail
@@ -43,6 +43,11 @@ apt_safe() {
     DEBIAN_FRONTEND=noninteractive apt-get "$@"
 }
 
+repo_exists() {
+    local needle="$1"
+    grep -Rqs "$needle" /etc/apt/sources.list /etc/apt/sources.list.d 2>/dev/null
+}
+
 # =============================================================================
 # PRE-FLIGHT CHECKS
 # =============================================================================
@@ -58,7 +63,6 @@ systemctl stop unattended-upgrades 2>/dev/null || true
 wait_for_apt
 apt_fix_if_needed
 
-# Collect config
 read -r -p "Enter your domain or server IP (e.g. example.com or 123.123.123.123): " SERVER_DOMAIN
 read -r -p "Enter MySQL root password to set: " -s MYSQL_ROOT_PASS; echo
 read -r -p "Enter a new sudo username to create (leave blank to skip): " NEW_USER
@@ -66,11 +70,19 @@ if [ -n "$NEW_USER" ]; then
     read -r -p "Password for $NEW_USER: " -s NEW_USER_PASS; echo
 fi
 
+read -r -p "Install Webmin? (y/N): " INSTALL_WEBMIN_INPUT
+INSTALL_WEBMIN_INPUT="${INSTALL_WEBMIN_INPUT,,}"
+INSTALL_WEBMIN="no"
+if [ "$INSTALL_WEBMIN_INPUT" = "y" ] || [ "$INSTALL_WEBMIN_INPUT" = "yes" ]; then
+    INSTALL_WEBMIN="yes"
+fi
+
 SUPERVISOR_USER="admin"
 SUPERVISOR_PASS=$(openssl rand -base64 12)
 NETDATA_PORT=19999
 WEBMIN_PORT=10000
 PM2_GUI_PORT=9002
+WEBMIN_STATUS="Skipped"
 
 # =============================================================================
 # SYSTEM UPDATE
@@ -109,11 +121,13 @@ ufw default allow outgoing
 ufw allow OpenSSH
 ufw allow 80/tcp
 ufw allow 443/tcp
-ufw allow ${WEBMIN_PORT}/tcp
 ufw allow ${NETDATA_PORT}/tcp
 ufw allow 9001/tcp
 ufw allow ${PM2_GUI_PORT}/tcp
-echo "y" | ufw enable
+if [ "$INSTALL_WEBMIN" = "yes" ]; then
+    ufw allow ${WEBMIN_PORT}/tcp
+fi
+ufw --force enable
 log "UFW firewall configured"
 
 # =============================================================================
@@ -208,6 +222,7 @@ echo "phpmyadmin phpmyadmin/mysql/app-pass password ${MYSQL_ROOT_PASS}" | debcon
 echo "phpmyadmin phpmyadmin/app-password-confirm password ${MYSQL_ROOT_PASS}" | debconf-set-selections
 apt_safe install -y phpmyadmin
 
+mkdir -p /etc/nginx/snippets
 cat > /etc/nginx/snippets/phpmyadmin.conf <<'EOF'
 location /phpmyadmin {
     root /usr/share/;
@@ -324,7 +339,7 @@ curl -fsSL https://get.netdata.cloud/kickstart.sh -o /tmp/netdata-kickstart.sh
 sh /tmp/netdata-kickstart.sh --non-interactive --stable-channel
 mkdir -p /etc/netdata
 if ! grep -q "bind to = 0.0.0.0" /etc/netdata/netdata.conf 2>/dev/null; then
-cat >> /etc/netdata/netdata.conf <<EOF
+    cat >> /etc/netdata/netdata.conf <<EOF
 
 [web]
     bind to = 0.0.0.0
@@ -336,18 +351,40 @@ systemctl restart netdata
 log "Netdata installed — Real-time stats on port ${NETDATA_PORT}"
 
 # =============================================================================
-# WEBMIN
+# WEBMIN (optional, auto-skipped if repo fails)
 # =============================================================================
 
-header "Webmin (Server Management GUI)"
-mkdir -p /etc/apt/keyrings
-curl -fsSL https://www.webmin.com/jcameron-key.asc -o /etc/apt/keyrings/jcameron-key.asc
-echo "deb [signed-by=/etc/apt/keyrings/jcameron-key.asc] https://download.webmin.com/download/repository sarge contrib" > /etc/apt/sources.list.d/webmin.list
-apt_safe update -y
-apt_safe install -y webmin
-systemctl enable webmin
-systemctl restart webmin
-log "Webmin installed on port ${WEBMIN_PORT}"
+if [ "$INSTALL_WEBMIN" = "yes" ]; then
+    header "Webmin (Server Management GUI)"
+    mkdir -p /etc/apt/keyrings
+    curl -fsSL https://www.webmin.com/jcameron-key.asc -o /etc/apt/keyrings/jcameron-key.asc || true
+    echo "deb [signed-by=/etc/apt/keyrings/jcameron-key.asc] https://download.webmin.com/download/repository sarge contrib" > /etc/apt/sources.list.d/webmin.list
+
+    if apt_safe update -y; then
+        if apt_safe install -y webmin; then
+            systemctl enable webmin
+            systemctl restart webmin
+            WEBMIN_STATUS="Installed"
+            log "Webmin installed on port ${WEBMIN_PORT}"
+        else
+            WEBMIN_STATUS="Skipped (install failed)"
+            warn "Webmin install failed, removing repo and continuing."
+            rm -f /etc/apt/sources.list.d/webmin.list /etc/apt/keyrings/jcameron-key.asc
+            apt_fix_if_needed
+            apt_safe update -y || true
+        fi
+    else
+        WEBMIN_STATUS="Skipped (repo signature issue)"
+        warn "Webmin repo is not accepted on this Ubuntu release. Skipping Webmin."
+        rm -f /etc/apt/sources.list.d/webmin.list /etc/apt/keyrings/jcameron-key.asc
+        apt_fix_if_needed
+        apt_safe update -y || true
+    fi
+else
+    header "Webmin"
+    WEBMIN_STATUS="Skipped by choice"
+    warn "Webmin skipped by user choice."
+fi
 
 # =============================================================================
 # DOCKER
@@ -357,7 +394,7 @@ header "Docker"
 install -m 0755 -d /etc/apt/keyrings
 curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
 chmod a+r /etc/apt/keyrings/docker.asc
-echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" | tee /etc/apt/sources.list.d/docker.list >/dev/null
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" > /etc/apt/sources.list.d/docker.list
 apt_safe update -y
 apt_safe install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
 systemctl enable docker
@@ -491,7 +528,7 @@ EOF
 # OPTIONAL SSL
 # =============================================================================
 
-if [[ "$SERVER_DOMAIN" != "" && "$SERVER_DOMAIN" != *[0-9].[0-9].[0-9].[0-9]* ]]; then
+if [[ -n "$SERVER_DOMAIN" && ! "$SERVER_DOMAIN" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     warn "Domain entered: ${SERVER_DOMAIN}. After DNS points to this server, run: certbot --nginx -d ${SERVER_DOMAIN}"
 fi
 
@@ -503,37 +540,24 @@ SERVER_IP=$(curl -4 -s ifconfig.me 2>/dev/null || hostname -I | awk '{print $1}'
 
 header "SETUP COMPLETE"
 echo -e "${GREEN}"
-echo "╔══════════════════════════════════════════════════════════════╗"
-echo "║         VPS SETUP COMPLETE — ACCESS URLS                    ║"
-echo "╠══════════════════════════════════════════════════════════════╣"
-echo "║  🌐 Your Server IP  : ${SERVER_IP}"
-echo "║"
-echo "║  📊 Netdata (Stats) : http://${SERVER_IP}:${NETDATA_PORT}"
-echo "║  🖥️  Webmin (Admin)  : https://${SERVER_IP}:${WEBMIN_PORT}"
-echo "║  🗄️  phpMyAdmin (DB) : http://${SERVER_IP}/phpmyadmin"
-echo "║  ⚙️  Supervisor GUI  : http://${SERVER_IP}:9001"
-echo "║     Username: ${SUPERVISOR_USER} | Password: ${SUPERVISOR_PASS}"
-echo "║  📦 PM2 GUI         : http://${SERVER_IP}:${PM2_GUI_PORT}"
-echo "║"
-echo "╠══════════════════════════════════════════════════════════════╣"
-echo "║  INSTALLED STACK                                             ║"
-echo "║  ✔ Nginx              ✔ PHP 8.3 + Composer                  ║"
-echo "║  ✔ MySQL 8 (secured)  ✔ phpMyAdmin                          ║"
-echo "║  ✔ Redis              ✔ Node.js 20 (NVM)                    ║"
-echo "║  ✔ PM2                ✔ Python 3.12 + pip                   ║"
-echo "║  ✔ Supervisor GUI     ✔ Docker + Compose                    ║"
-echo "║  ✔ Netdata monitoring ✔ Webmin control panel                ║"
-echo "║  ✔ UFW Firewall       ✔ Fail2Ban                            ║"
-echo "║  ✔ Certbot (SSL ready)                                       ║"
-echo "╠══════════════════════════════════════════════════════════════╣"
-echo "║  NEXT STEPS                                                  ║"
-echo "║  1. SSL:  certbot --nginx -d yourdomain.com                  ║"
-echo "║  2. Laravel template: /etc/nginx/templates/laravel.conf.template ║"
-echo "║  3. Node template:    /etc/nginx/templates/nodejs.conf.template  ║"
-echo "║  4. Supervisor sites: /etc/supervisor/sites/                 ║"
-echo "║  5. PM2 terminal UI:  pm2 monit                              ║"
-echo "║  6. MySQL root pass saved — store it safely!                 ║"
-echo "╚══════════════════════════════════════════════════════════════╝"
+echo "╔════════════════════════════════════════════════════════════════════╗"
+echo "║               VPS SETUP COMPLETE — ACCESS URLS                   ║"
+echo "╠════════════════════════════════════════════════════════════════════╣"
+echo "║  🌐 Server IP        : ${SERVER_IP}"
+echo "║  📊 Netdata          : http://${SERVER_IP}:${NETDATA_PORT}"
+echo "║  🗄️  phpMyAdmin       : http://${SERVER_IP}/phpmyadmin"
+echo "║  ⚙️  Supervisor GUI   : http://${SERVER_IP}:9001"
+echo "║     Username         : ${SUPERVISOR_USER}"
+echo "║     Password         : ${SUPERVISOR_PASS}"
+echo "║  📦 PM2 GUI          : http://${SERVER_IP}:${PM2_GUI_PORT}"
+echo "║  🖥️  Webmin          : ${WEBMIN_STATUS}"
+echo "╠════════════════════════════════════════════════════════════════════╣"
+echo "║  NEXT STEPS                                                       ║"
+echo "║  1. SSL: certbot --nginx -d yourdomain.com                        ║"
+echo "║  2. PM2 monitor: pm2 monit                                        ║"
+echo "║  3. Templates: /etc/nginx/templates/                              ║"
+echo "║  4. Supervisor sites: /etc/supervisor/sites/                      ║"
+echo "╚════════════════════════════════════════════════════════════════════╝"
 echo -e "${NC}"
 
 cat > /root/vps-credentials.txt <<EOF
@@ -549,17 +573,20 @@ Supervisor Web GUI:
   User: ${SUPERVISOR_USER}
   Pass: ${SUPERVISOR_PASS}
 
-Webmin:
-  URL:   https://${SERVER_IP}:${WEBMIN_PORT}
-  Login: root + your root password
-
 phpMyAdmin:
   URL:  http://${SERVER_IP}/phpmyadmin
   User: root
   Pass: ${MYSQL_ROOT_PASS}
 
-Netdata:  http://${SERVER_IP}:${NETDATA_PORT}
-PM2 GUI:  http://${SERVER_IP}:${PM2_GUI_PORT}
+Netdata:
+  URL:  http://${SERVER_IP}:${NETDATA_PORT}
+
+PM2 GUI:
+  URL:  http://${SERVER_IP}:${PM2_GUI_PORT}
+
+Webmin:
+  Status: ${WEBMIN_STATUS}
+  URL:    https://${SERVER_IP}:${WEBMIN_PORT}
 EOF
 
 chmod 600 /root/vps-credentials.txt
