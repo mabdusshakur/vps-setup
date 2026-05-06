@@ -1,0 +1,536 @@
+#!/bin/bash
+
+# =============================================================================
+#  VPS FULL STACK SETUP SCRIPT
+#  Ubuntu 24.04 LTS
+#  Installs: PHP, Node.js, Python, MySQL, Redis, Nginx, Supervisor,
+#            PM2, Docker, Netdata, phpMyAdmin, Webmin, UFW Firewall,
+#            SSL (Certbot), and web-based GUI tools
+# =============================================================================
+
+set -e
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+CYAN='\033[0;36m'
+NC='\033[0m'
+
+log()    { echo -e "${GREEN}[✔]${NC} $1"; }
+warn()   { echo -e "${YELLOW}[!]${NC} $1"; }
+info()   { echo -e "${BLUE}[→]${NC} $1"; }
+header() { echo -e "\n${CYAN}========== $1 ==========${NC}\n"; }
+error()  { echo -e "${RED}[✘]${NC} $1"; exit 1; }
+
+# =============================================================================
+# PRE-FLIGHT CHECKS
+# =============================================================================
+
+[ "$EUID" -ne 0 ] && error "Please run as root: sudo bash vps-setup.sh"
+
+header "VPS Setup Starting"
+info "This will install a full stack server environment."
+info "Estimated time: 10-20 minutes depending on VPS speed."
+echo ""
+
+# Collect config
+read -p "Enter your domain or server IP (e.g. example.com or 123.123.123.123): " SERVER_DOMAIN
+read -p "Enter MySQL root password to set: " -s MYSQL_ROOT_PASS; echo
+read -p "Enter a new sudo username to create (leave blank to skip): " NEW_USER
+if [ -n "$NEW_USER" ]; then
+    read -p "Password for $NEW_USER: " -s NEW_USER_PASS; echo
+fi
+
+SUPERVISOR_USER="admin"
+SUPERVISOR_PASS=$(openssl rand -base64 12)
+NETDATA_PORT=19999
+WEBMIN_PORT=10000
+
+# =============================================================================
+# SYSTEM UPDATE
+# =============================================================================
+
+header "System Update"
+apt-get update -y && apt-get upgrade -y
+apt-get install -y \
+    curl wget git unzip zip gnupg2 ca-certificates lsb-release \
+    software-properties-common apt-transport-https \
+    build-essential htop nano vim ufw fail2ban \
+    openssl net-tools dnsutils
+log "System packages installed"
+
+# =============================================================================
+# CREATE SUDO USER (optional)
+# =============================================================================
+
+if [ -n "$NEW_USER" ]; then
+    header "Creating User: $NEW_USER"
+    useradd -m -s /bin/bash "$NEW_USER" || true
+    echo "$NEW_USER:$NEW_USER_PASS" | chpasswd
+    usermod -aG sudo "$NEW_USER"
+    log "User $NEW_USER created with sudo access"
+fi
+
+# =============================================================================
+# FIREWALL (UFW)
+# =============================================================================
+
+header "Firewall Setup (UFW)"
+ufw default deny incoming
+ufw default allow outgoing
+ufw allow ssh
+ufw allow 80/tcp
+ufw allow 443/tcp
+ufw allow $WEBMIN_PORT/tcp   # Webmin GUI
+ufw allow $NETDATA_PORT/tcp  # Netdata stats
+ufw allow 9001/tcp           # Supervisor GUI
+echo "y" | ufw enable
+log "UFW firewall configured"
+
+# =============================================================================
+# NGINX
+# =============================================================================
+
+header "Nginx Web Server"
+apt-get install -y nginx
+systemctl enable nginx
+systemctl start nginx
+log "Nginx installed"
+
+# =============================================================================
+# PHP (8.3 + common extensions)
+# =============================================================================
+
+header "PHP 8.3"
+add-apt-repository ppa:ondrej/php -y
+apt-get update -y
+apt-get install -y \
+    php8.3 php8.3-fpm php8.3-cli php8.3-common \
+    php8.3-mysql php8.3-pgsql php8.3-sqlite3 \
+    php8.3-gd php8.3-curl php8.3-mbstring \
+    php8.3-xml php8.3-zip php8.3-bcmath \
+    php8.3-intl php8.3-readline php8.3-redis \
+    php8.3-imagick php8.3-soap php8.3-opcache
+
+systemctl enable php8.3-fpm
+systemctl start php8.3-fpm
+
+# Install Composer
+curl -sS https://getcomposer.org/installer | php -- --install-dir=/usr/local/bin --filename=composer
+log "PHP 8.3 + Composer installed"
+
+# =============================================================================
+# NODE.JS (via NVM for version flexibility)
+# =============================================================================
+
+header "Node.js (via NVM)"
+curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.39.7/install.sh | bash
+export NVM_DIR="$HOME/.nvm"
+[ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
+
+nvm install 20
+nvm use 20
+nvm alias default 20
+
+# Make node/npm globally accessible
+NODE_PATH=$(nvm which current)
+ln -sf "$NODE_PATH" /usr/local/bin/node
+ln -sf "$(dirname $NODE_PATH)/npm" /usr/local/bin/npm
+ln -sf "$(dirname $NODE_PATH)/npx" /usr/local/bin/npx
+
+# Install PM2 globally
+npm install -g pm2
+pm2 startup systemd -u root --hp /root
+log "Node.js 20 + PM2 installed"
+
+# =============================================================================
+# PYTHON (3.12 + pip + venv)
+# =============================================================================
+
+header "Python 3.12"
+apt-get install -y python3 python3-pip python3-venv python3-dev
+pip3 install --break-system-packages virtualenv gunicorn uvicorn
+log "Python 3.12 + pip installed"
+
+# =============================================================================
+# MYSQL 8
+# =============================================================================
+
+header "MySQL 8"
+apt-get install -y mysql-server
+
+# Secure MySQL
+mysql -e "ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY '$MYSQL_ROOT_PASS';"
+mysql -u root -p"$MYSQL_ROOT_PASS" -e "DELETE FROM mysql.user WHERE User='';"
+mysql -u root -p"$MYSQL_ROOT_PASS" -e "DELETE FROM mysql.user WHERE User='root' AND Host NOT IN ('localhost', '127.0.0.1', '::1');"
+mysql -u root -p"$MYSQL_ROOT_PASS" -e "DROP DATABASE IF EXISTS test;"
+mysql -u root -p"$MYSQL_ROOT_PASS" -e "FLUSH PRIVILEGES;"
+
+systemctl enable mysql
+log "MySQL 8 installed and secured"
+
+# =============================================================================
+# phpMyAdmin (Web GUI for MySQL)
+# =============================================================================
+
+header "phpMyAdmin"
+DEBIAN_FRONTEND=noninteractive apt-get install -y phpmyadmin
+
+# Create Nginx config for phpMyAdmin
+cat > /etc/nginx/snippets/phpmyadmin.conf << 'EOF'
+location /phpmyadmin {
+    root /usr/share/;
+    index index.php index.html index.htm;
+    location ~ ^/phpmyadmin/(.+\.php)$ {
+        try_files $uri =404;
+        root /usr/share/;
+        fastcgi_pass unix:/run/php/php8.3-fpm.sock;
+        fastcgi_index index.php;
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+        include fastcgi_params;
+    }
+    location ~* ^/phpmyadmin/(.+\.(jpg|jpeg|gif|css|png|js|ico|html|xml|txt))$ {
+        root /usr/share/;
+    }
+}
+EOF
+log "phpMyAdmin installed at /phpmyadmin"
+
+# =============================================================================
+# REDIS
+# =============================================================================
+
+header "Redis"
+apt-get install -y redis-server
+sed -i 's/^supervised no/supervised systemd/' /etc/redis/redis.conf
+systemctl enable redis-server
+systemctl restart redis-server
+log "Redis installed"
+
+# =============================================================================
+# SUPERVISOR (PHP Queue / Worker Manager)
+# =============================================================================
+
+header "Supervisor + Web GUI"
+apt-get install -y supervisor
+
+# Enable Supervisor web interface
+cat > /etc/supervisor/conf.d/inet_http_server.conf << EOF
+[inet_http_server]
+port=*:9001
+username=$SUPERVISOR_USER
+password=$SUPERVISOR_PASS
+EOF
+
+# Create directory for project supervisor configs
+mkdir -p /etc/supervisor/sites
+
+# Example Laravel queue worker config (template)
+cat > /etc/supervisor/sites/example-laravel-worker.conf.template << 'EOF'
+[program:laravel-worker]
+process_name=%(program_name)s_%(process_num)02d
+command=php /var/www/YOUR_PROJECT/artisan queue:work redis --sleep=3 --tries=3 --max-time=3600
+autostart=true
+autorestart=true
+stopasgroup=true
+killasgroup=true
+user=www-data
+numprocs=4
+redirect_stderr=true
+stdout_logfile=/var/www/YOUR_PROJECT/storage/logs/worker.log
+stopwaitsecs=3600
+EOF
+
+systemctl enable supervisor
+systemctl restart supervisor
+log "Supervisor installed — Web GUI on port 9001"
+
+# =============================================================================
+# PM2 Web GUI (pm2-gui via keymetrics alternative: PM2 Web)
+# =============================================================================
+
+header "PM2 Web Dashboard"
+npm install -g pm2-gui || true
+# pm2-gui is lightweight and accessible via browser
+# Note: Also installs @pm2/io for metrics
+npm install -g @pm2/io || true
+
+# pm2 plus is free tier available, but for self-hosted:
+# We'll use pm2-web (open source)
+npm install -g pm2-web || true
+
+# Create PM2 startup script
+cat > /usr/local/bin/start-pm2-web << 'EOF'
+#!/bin/bash
+pm2-web --config /etc/pm2-web.config.js
+EOF
+chmod +x /usr/local/bin/start-pm2-web
+
+cat > /etc/pm2-web.config.js << 'EOF'
+module.exports = {
+    "www": {
+        "port": 9002,
+        "host": "0.0.0.0",
+        "authentication": {
+            "enabled": false
+        }
+    }
+}
+EOF
+
+ufw allow 9002/tcp
+log "PM2 Web dashboard installed on port 9002"
+
+# =============================================================================
+# NETDATA (Real-time Server Stats GUI)
+# =============================================================================
+
+header "Netdata (Server Monitoring)"
+curl https://get.netdata.cloud/kickstart.sh > /tmp/netdata-kickstart.sh
+sh /tmp/netdata-kickstart.sh --non-interactive --dont-start-it
+
+# Configure Netdata
+cat >> /etc/netdata/netdata.conf << EOF
+
+[web]
+    bind to = 0.0.0.0
+    port = $NETDATA_PORT
+EOF
+
+systemctl enable netdata
+systemctl start netdata
+log "Netdata installed — Real-time stats on port $NETDATA_PORT"
+
+# =============================================================================
+# WEBMIN (Full Server Management GUI)
+# =============================================================================
+
+header "Webmin (Server Management GUI)"
+curl -o /etc/apt/keyrings/jcameron-key.asc https://www.webmin.com/jcameron-key.asc
+echo "deb [signed-by=/etc/apt/keyrings/jcameron-key.asc] https://download.webmin.com/download/repository sarge contrib" \
+    > /etc/apt/sources.list.d/webmin.list
+apt-get update -y
+apt-get install -y webmin
+
+systemctl enable webmin
+systemctl start webmin
+log "Webmin installed on port $WEBMIN_PORT"
+
+# =============================================================================
+# DOCKER (for future containerized projects)
+# =============================================================================
+
+header "Docker"
+install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+chmod a+r /etc/apt/keyrings/docker.asc
+
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] \
+    https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" \
+    | tee /etc/apt/sources.list.d/docker.list > /dev/null
+
+apt-get update -y
+apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+
+systemctl enable docker
+systemctl start docker
+[ -n "$NEW_USER" ] && usermod -aG docker "$NEW_USER"
+log "Docker + Docker Compose installed"
+
+# =============================================================================
+# CERTBOT (Free SSL via Let's Encrypt)
+# =============================================================================
+
+header "Certbot (SSL)"
+apt-get install -y certbot python3-certbot-nginx
+log "Certbot installed — run: certbot --nginx -d yourdomain.com"
+
+# =============================================================================
+# FAIL2BAN (Brute force protection)
+# =============================================================================
+
+header "Fail2Ban"
+systemctl enable fail2ban
+systemctl start fail2ban
+log "Fail2Ban installed and active"
+
+# =============================================================================
+# DEFAULT NGINX SITE CONFIG
+# =============================================================================
+
+header "Default Nginx Config"
+cat > /etc/nginx/sites-available/default << 'EOF'
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    root /var/www/html;
+    index index.php index.html;
+    server_name _;
+
+    include snippets/phpmyadmin.conf;
+
+    location / {
+        try_files $uri $uri/ =404;
+    }
+
+    location ~ \.php$ {
+        include snippets/fastcgi-php.conf;
+        fastcgi_pass unix:/run/php/php8.3-fpm.sock;
+    }
+
+    location ~ /\.ht {
+        deny all;
+    }
+}
+EOF
+
+nginx -t && systemctl reload nginx
+log "Default Nginx config applied"
+
+# =============================================================================
+# LARAVEL PROJECT NGINX TEMPLATE
+# =============================================================================
+
+mkdir -p /etc/nginx/templates
+
+cat > /etc/nginx/templates/laravel.conf.template << 'EOF'
+server {
+    listen 80;
+    server_name YOUR_DOMAIN.com;
+    root /var/www/YOUR_PROJECT/public;
+    index index.php;
+
+    add_header X-Frame-Options "SAMEORIGIN";
+    add_header X-Content-Type-Options "nosniff";
+
+    charset utf-8;
+
+    location / {
+        try_files $uri $uri/ /index.php?$query_string;
+    }
+
+    location = /favicon.ico { access_log off; log_not_found off; }
+    location = /robots.txt  { access_log off; log_not_found off; }
+
+    error_page 404 /index.php;
+
+    location ~ \.php$ {
+        fastcgi_pass unix:/var/run/php/php8.3-fpm.sock;
+        fastcgi_param SCRIPT_FILENAME $realpath_root$fastcgi_script_name;
+        include fastcgi_params;
+    }
+
+    location ~ /\.(?!well-known).* {
+        deny all;
+    }
+}
+EOF
+
+cat > /etc/nginx/templates/nodejs.conf.template << 'EOF'
+server {
+    listen 80;
+    server_name YOUR_DOMAIN.com;
+
+    location / {
+        proxy_pass http://localhost:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection 'upgrade';
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_cache_bypass $http_upgrade;
+    }
+}
+EOF
+
+log "Nginx templates created in /etc/nginx/templates/"
+
+# =============================================================================
+# USEFUL ALIASES
+# =============================================================================
+
+cat >> /root/.bashrc << 'EOF'
+
+# VPS Management Aliases
+alias ll='ls -alF'
+alias nginx-reload='nginx -t && systemctl reload nginx'
+alias php-restart='systemctl restart php8.3-fpm'
+alias sup='supervisorctl'
+alias sup-status='supervisorctl status'
+alias pm2-list='pm2 list'
+alias check-ports='ss -tulnp'
+alias server-stats='htop'
+EOF
+
+# =============================================================================
+# SUMMARY REPORT
+# =============================================================================
+
+SERVER_IP=$(curl -s ifconfig.me 2>/dev/null || hostname -I | awk '{print $1}')
+
+header "SETUP COMPLETE"
+
+echo -e "${GREEN}"
+echo "╔══════════════════════════════════════════════════════════════╗"
+echo "║              VPS SETUP COMPLETE — ACCESS URLS                ║"
+echo "╠══════════════════════════════════════════════════════════════╣"
+echo "║  🌐 Your Server IP   : $SERVER_IP"
+echo "║"
+echo "║  📊 Netdata (Stats)  : http://$SERVER_IP:$NETDATA_PORT"
+echo "║  🖥️  Webmin (Admin)   : https://$SERVER_IP:$WEBMIN_PORT"
+echo "║  🗄️  phpMyAdmin (DB)  : http://$SERVER_IP/phpmyadmin"
+echo "║  ⚙️  Supervisor GUI   : http://$SERVER_IP:9001"
+echo "║      Username: $SUPERVISOR_USER | Password: $SUPERVISOR_PASS"
+echo "║  📦  PM2 Web GUI      : http://$SERVER_IP:9002"
+echo "║"
+echo "╠══════════════════════════════════════════════════════════════╣"
+echo "║  INSTALLED STACK                                             ║"
+echo "║  ✔ Nginx                  ✔ PHP 8.3 + Composer              ║"
+echo "║  ✔ MySQL 8 (secured)      ✔ phpMyAdmin                      ║"
+echo "║  ✔ Redis                  ✔ Node.js 20 (NVM)                ║"
+echo "║  ✔ PM2 + PM2 Web GUI      ✔ Python 3.12 + pip               ║"
+echo "║  ✔ Supervisor + Web GUI   ✔ Docker + Compose                ║"
+echo "║  ✔ Netdata monitoring     ✔ Webmin control panel            ║"
+echo "║  ✔ UFW Firewall           ✔ Fail2Ban                        ║"
+echo "║  ✔ Certbot (SSL ready)                                       ║"
+echo "╠══════════════════════════════════════════════════════════════╣"
+echo "║  NEXT STEPS                                                  ║"
+echo "║  1. SSL: certbot --nginx -d yourdomain.com                  ║"
+echo "║  2. Laravel template: /etc/nginx/templates/laravel.conf.tmpl║"
+echo "║  3. Node template:    /etc/nginx/templates/nodejs.conf.tmpl ║"
+echo "║  4. Supervisor sites: /etc/supervisor/sites/                ║"
+echo "║  5. MySQL root pass saved — store it safely!                ║"
+echo "╚══════════════════════════════════════════════════════════════╝"
+echo -e "${NC}"
+
+# Save credentials to file
+cat > /root/vps-credentials.txt << EOF
+VPS Setup Credentials - $(date)
+================================
+Server IP: $SERVER_IP
+
+MySQL Root Password: $MYSQL_ROOT_PASS
+
+Supervisor Web GUI:
+  URL: http://$SERVER_IP:9001
+  User: $SUPERVISOR_USER
+  Pass: $SUPERVISOR_PASS
+
+Webmin:
+  URL: https://$SERVER_IP:$WEBMIN_PORT
+  Login: root + your root password
+
+phpMyAdmin:
+  URL: http://$SERVER_IP/phpmyadmin
+  User: root
+  Pass: (your MySQL root password above)
+
+Netdata: http://$SERVER_IP:$NETDATA_PORT
+PM2 Web: http://$SERVER_IP:9002
+EOF
+
+chmod 600 /root/vps-credentials.txt
+echo -e "${YELLOW}Credentials saved to: /root/vps-credentials.txt${NC}"
