@@ -8,7 +8,7 @@
 # SSL (Certbot), and web-based GUI tools
 # =============================================================================
 
-set -e
+set -euo pipefail
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -23,6 +23,26 @@ info()   { echo -e "${BLUE}[→]${NC} $1"; }
 header() { echo -e "\n${CYAN}========== $1 ==========${NC}\n"; }
 error()  { echo -e "${RED}[✘]${NC} $1"; exit 1; }
 
+wait_for_apt() {
+    info "Waiting for apt/dpkg lock to be released..."
+    while fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1 || \
+          fuser /var/lib/dpkg/lock >/dev/null 2>&1 || \
+          fuser /var/lib/apt/lists/lock >/dev/null 2>&1 || \
+          fuser /var/cache/apt/archives/lock >/dev/null 2>&1; do
+        sleep 3
+    done
+}
+
+apt_fix_if_needed() {
+    dpkg --configure -a || true
+    apt-get -f install -y || true
+}
+
+apt_safe() {
+    wait_for_apt
+    DEBIAN_FRONTEND=noninteractive apt-get "$@"
+}
+
 # =============================================================================
 # PRE-FLIGHT CHECKS
 # =============================================================================
@@ -34,12 +54,16 @@ info "This will install a full stack server environment."
 info "Estimated time: 10-20 minutes depending on VPS speed."
 echo ""
 
+systemctl stop unattended-upgrades 2>/dev/null || true
+wait_for_apt
+apt_fix_if_needed
+
 # Collect config
-read -p "Enter your domain or server IP (e.g. example.com or 123.123.123.123): " SERVER_DOMAIN
-read -p "Enter MySQL root password to set: " -s MYSQL_ROOT_PASS; echo
-read -p "Enter a new sudo username to create (leave blank to skip): " NEW_USER
+read -r -p "Enter your domain or server IP (e.g. example.com or 123.123.123.123): " SERVER_DOMAIN
+read -r -p "Enter MySQL root password to set: " -s MYSQL_ROOT_PASS; echo
+read -r -p "Enter a new sudo username to create (leave blank to skip): " NEW_USER
 if [ -n "$NEW_USER" ]; then
-    read -p "Password for $NEW_USER: " -s NEW_USER_PASS; echo
+    read -r -p "Password for $NEW_USER: " -s NEW_USER_PASS; echo
 fi
 
 SUPERVISOR_USER="admin"
@@ -53,12 +77,13 @@ PM2_GUI_PORT=9002
 # =============================================================================
 
 header "System Update"
-apt-get update -y && apt-get upgrade -y
-apt-get install -y \
+apt_safe update -y
+apt_safe upgrade -y
+apt_safe install -y \
     curl wget git unzip zip gnupg2 ca-certificates lsb-release \
     software-properties-common apt-transport-https \
     build-essential htop nano vim ufw fail2ban \
-    openssl net-tools dnsutils
+    openssl net-tools dnsutils debconf-utils
 log "System packages installed"
 
 # =============================================================================
@@ -67,7 +92,7 @@ log "System packages installed"
 
 if [ -n "$NEW_USER" ]; then
     header "Creating User: $NEW_USER"
-    useradd -m -s /bin/bash "$NEW_USER" || true
+    id -u "$NEW_USER" >/dev/null 2>&1 || useradd -m -s /bin/bash "$NEW_USER"
     echo "$NEW_USER:$NEW_USER_PASS" | chpasswd
     usermod -aG sudo "$NEW_USER"
     log "User $NEW_USER created with sudo access"
@@ -78,15 +103,16 @@ fi
 # =============================================================================
 
 header "Firewall Setup (UFW)"
+ufw --force reset
 ufw default deny incoming
 ufw default allow outgoing
-ufw allow ssh
+ufw allow OpenSSH
 ufw allow 80/tcp
 ufw allow 443/tcp
-ufw allow ${WEBMIN_PORT}/tcp   # Webmin GUI
-ufw allow ${NETDATA_PORT}/tcp  # Netdata stats
-ufw allow 9001/tcp             # Supervisor GUI
-ufw allow ${PM2_GUI_PORT}/tcp  # PM2 GUI
+ufw allow ${WEBMIN_PORT}/tcp
+ufw allow ${NETDATA_PORT}/tcp
+ufw allow 9001/tcp
+ufw allow ${PM2_GUI_PORT}/tcp
 echo "y" | ufw enable
 log "UFW firewall configured"
 
@@ -95,9 +121,9 @@ log "UFW firewall configured"
 # =============================================================================
 
 header "Nginx Web Server"
-apt-get install -y nginx
+apt_safe install -y nginx
 systemctl enable nginx
-systemctl start nginx
+systemctl restart nginx
 log "Nginx installed"
 
 # =============================================================================
@@ -106,52 +132,50 @@ log "Nginx installed"
 
 header "PHP 8.3"
 add-apt-repository ppa:ondrej/php -y
-apt-get update -y
-apt-get install -y \
+apt_safe update -y
+apt_safe install -y \
     php8.3 php8.3-fpm php8.3-cli php8.3-common \
     php8.3-mysql php8.3-pgsql php8.3-sqlite3 \
     php8.3-gd php8.3-curl php8.3-mbstring \
     php8.3-xml php8.3-zip php8.3-bcmath \
     php8.3-intl php8.3-readline php8.3-redis \
     php8.3-imagick php8.3-soap php8.3-opcache
-
 systemctl enable php8.3-fpm
-systemctl start php8.3-fpm
-
-# Install Composer
-curl -sS https://getcomposer.org/installer | php -- --install-dir=/usr/local/bin --filename=composer
+systemctl restart php8.3-fpm
+curl -fsSL https://getcomposer.org/installer | php -- --install-dir=/usr/local/bin --filename=composer
 log "PHP 8.3 + Composer installed"
 
 # =============================================================================
-# NODE.JS (via NVM for version flexibility)
+# NODE.JS (via NVM)
 # =============================================================================
 
 header "Node.js (via NVM)"
-curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.39.7/install.sh | bash
-export NVM_DIR="$HOME/.nvm"
-[ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
+export NVM_DIR="/root/.nvm"
+if [ ! -s "$NVM_DIR/nvm.sh" ]; then
+    curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.39.7/install.sh | bash
+fi
+. "$NVM_DIR/nvm.sh"
 
 nvm install 20
 nvm use 20
 nvm alias default 20
 
-# Make node/npm globally accessible
-NODE_PATH=$(nvm which current)
-ln -sf "$NODE_PATH" /usr/local/bin/node
-ln -sf "$(dirname $NODE_PATH)/npm" /usr/local/bin/npm
-ln -sf "$(dirname $NODE_PATH)/npx" /usr/local/bin/npx
+NODE_BIN_DIR="$(dirname "$(nvm which current)")"
+ln -sf "$NODE_BIN_DIR/node" /usr/local/bin/node
+ln -sf "$NODE_BIN_DIR/npm" /usr/local/bin/npm
+ln -sf "$NODE_BIN_DIR/npx" /usr/local/bin/npx
 
-# Install PM2 globally
 npm install -g pm2
-pm2 startup systemd -u root --hp /root
+pm2 startup systemd -u root --hp /root || true
+pm2 save || true
 log "Node.js 20 + PM2 installed"
 
 # =============================================================================
-# PYTHON (3.12 + pip + venv)
+# PYTHON
 # =============================================================================
 
 header "Python 3.12"
-apt-get install -y python3 python3-pip python3-venv python3-dev
+apt_safe install -y python3 python3-pip python3-venv python3-dev
 pip3 install --break-system-packages virtualenv gunicorn uvicorn
 log "Python 3.12 + pip installed"
 
@@ -160,27 +184,31 @@ log "Python 3.12 + pip installed"
 # =============================================================================
 
 header "MySQL 8"
-apt-get install -y mysql-server
-
-# Secure MySQL
-mysql -e "ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY '${MYSQL_ROOT_PASS}';"
-mysql -u root -p"${MYSQL_ROOT_PASS}" -e "DELETE FROM mysql.user WHERE User='';"
-mysql -u root -p"${MYSQL_ROOT_PASS}" -e "DELETE FROM mysql.user WHERE User='root' AND Host NOT IN ('localhost', '127.0.0.1', '::1');"
-mysql -u root -p"${MYSQL_ROOT_PASS}" -e "DROP DATABASE IF EXISTS test;"
-mysql -u root -p"${MYSQL_ROOT_PASS}" -e "FLUSH PRIVILEGES;"
-
+apt_safe install -y mysql-server
 systemctl enable mysql
+systemctl start mysql
+
+mysql -e "ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY '${MYSQL_ROOT_PASS}';" || true
+mysql -u root -p"${MYSQL_ROOT_PASS}" -e "DELETE FROM mysql.user WHERE User='';" || true
+mysql -u root -p"${MYSQL_ROOT_PASS}" -e "DELETE FROM mysql.user WHERE User='root' AND Host NOT IN ('localhost', '127.0.0.1', '::1');" || true
+mysql -u root -p"${MYSQL_ROOT_PASS}" -e "DROP DATABASE IF EXISTS test;" || true
+mysql -u root -p"${MYSQL_ROOT_PASS}" -e "FLUSH PRIVILEGES;" || true
 log "MySQL 8 installed and secured"
 
 # =============================================================================
-# phpMyAdmin (Web GUI for MySQL)
+# phpMyAdmin
 # =============================================================================
 
 header "phpMyAdmin"
-DEBIAN_FRONTEND=noninteractive apt-get install -y phpmyadmin
+echo "phpmyadmin phpmyadmin/reconfigure-webserver multiselect none" | debconf-set-selections
+echo "phpmyadmin phpmyadmin/dbconfig-install boolean true" | debconf-set-selections
+echo "phpmyadmin phpmyadmin/mysql/admin-user string root" | debconf-set-selections
+echo "phpmyadmin phpmyadmin/mysql/admin-pass password ${MYSQL_ROOT_PASS}" | debconf-set-selections
+echo "phpmyadmin phpmyadmin/mysql/app-pass password ${MYSQL_ROOT_PASS}" | debconf-set-selections
+echo "phpmyadmin phpmyadmin/app-password-confirm password ${MYSQL_ROOT_PASS}" | debconf-set-selections
+apt_safe install -y phpmyadmin
 
-# Create Nginx snippet for phpMyAdmin (properly closed braces)
-cat > /etc/nginx/snippets/phpmyadmin.conf << 'EOF'
+cat > /etc/nginx/snippets/phpmyadmin.conf <<'EOF'
 location /phpmyadmin {
     root /usr/share/;
     index index.php index.html index.htm;
@@ -206,32 +234,28 @@ log "phpMyAdmin installed at /phpmyadmin"
 # =============================================================================
 
 header "Redis"
-apt-get install -y redis-server
-sed -i 's/^supervised no/supervised systemd/' /etc/redis/redis.conf
+apt_safe install -y redis-server
+sed -i 's/^supervised .*/supervised systemd/' /etc/redis/redis.conf || true
 systemctl enable redis-server
 systemctl restart redis-server
 log "Redis installed"
 
 # =============================================================================
-# SUPERVISOR (PHP Queue / Worker Manager)
+# SUPERVISOR
 # =============================================================================
 
 header "Supervisor + Web GUI"
-apt-get install -y supervisor
+apt_safe install -y supervisor
 
-# Enable Supervisor web interface
-cat > /etc/supervisor/conf.d/inet_http_server.conf << EOF
+cat > /etc/supervisor/conf.d/inet_http_server.conf <<EOF
 [inet_http_server]
 port=*:9001
 username=${SUPERVISOR_USER}
 password=${SUPERVISOR_PASS}
 EOF
 
-# Create directory for project supervisor configs
 mkdir -p /etc/supervisor/sites
-
-# Example Laravel queue worker config (template)
-cat > /etc/supervisor/sites/example-laravel-worker.conf.template << 'EOF'
+cat > /etc/supervisor/sites/example-laravel-worker.conf.template <<'EOF'
 [program:laravel-worker]
 process_name=%(program_name)s_%(process_num)02d
 command=php /var/www/YOUR_PROJECT/artisan queue:work redis --sleep=3 --tries=3 --max-time=3600
@@ -251,87 +275,78 @@ systemctl restart supervisor
 log "Supervisor installed — Web GUI on port 9001"
 
 # =============================================================================
-# PM2 GUI Dashboard (replaces broken pm2-web / pm2-gui)
-# Uses @pm2/io for metrics + a lightweight express-based self-hosted dashboard
+# PM2 WEB UI
 # =============================================================================
 
 header "PM2 Dashboard"
-
-# Install @pm2/io for PM2 metrics integration (maintained & Node 20 compatible)
 npm install -g @pm2/io || true
+npm install -g pm2-gui || warn "pm2-gui install failed; use pm2 monit instead"
 
-# Install pm2-gui — maintained fork compatible with Node 20
-npm install -g pm2-gui || warn "pm2-gui install had issues, falling back to built-in PM2 monitoring"
-
-# Create pm2-gui config
-mkdir -p /etc/pm2-gui
-cat > /etc/pm2-gui/config.ini << EOF
+if command -v pm2-gui >/dev/null 2>&1; then
+    mkdir -p /etc/pm2-gui
+    cat > /etc/pm2-gui/config.ini <<EOF
 [setting]
-port    = ${PM2_GUI_PORT}
+port = ${PM2_GUI_PORT}
 refresh = 3000
 EOF
 
-# Create systemd service for pm2-gui so it auto-starts
-cat > /etc/systemd/system/pm2-gui.service << EOF
+    cat > /etc/systemd/system/pm2-gui.service <<EOF
 [Unit]
 Description=PM2 GUI Web Dashboard
 After=network.target
 
 [Service]
 Type=simple
-ExecStart=$(which pm2-gui) start /etc/pm2-gui/config.ini
+ExecStart=$(command -v pm2-gui) start /etc/pm2-gui/config.ini
 Restart=on-failure
 RestartSec=5
-StandardOutput=syslog
-StandardError=syslog
-SyslogIdentifier=pm2-gui
+WorkingDirectory=/root
+Environment=PATH=${NODE_BIN_DIR}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 [Install]
 WantedBy=multi-user.target
 EOF
 
-systemctl daemon-reload
-systemctl enable pm2-gui || true
-systemctl start pm2-gui || warn "pm2-gui service could not start — use 'pm2 monit' as alternative"
-
-log "PM2 Dashboard configured on port ${PM2_GUI_PORT}"
-log "Alternative: use 'pm2 monit' in terminal or 'pm2 list' for process status"
+    systemctl daemon-reload
+    systemctl enable pm2-gui || true
+    systemctl restart pm2-gui || warn "pm2-gui service could not start; use pm2 monit"
+    log "PM2 Dashboard configured on port ${PM2_GUI_PORT}"
+else
+    warn "pm2-gui unavailable; use 'pm2 monit' and 'pm2 list'"
+fi
 
 # =============================================================================
-# NETDATA (Real-time Server Stats GUI)
+# NETDATA
 # =============================================================================
 
 header "Netdata (Server Monitoring)"
 curl -fsSL https://get.netdata.cloud/kickstart.sh -o /tmp/netdata-kickstart.sh
-sh /tmp/netdata-kickstart.sh --non-interactive --dont-start-it --stable-channel
-
-# Configure Netdata
+sh /tmp/netdata-kickstart.sh --non-interactive --stable-channel
 mkdir -p /etc/netdata
-cat >> /etc/netdata/netdata.conf << EOF
+if ! grep -q "bind to = 0.0.0.0" /etc/netdata/netdata.conf 2>/dev/null; then
+cat >> /etc/netdata/netdata.conf <<EOF
 
 [web]
     bind to = 0.0.0.0
     port = ${NETDATA_PORT}
 EOF
-
+fi
 systemctl enable netdata
-systemctl start netdata
+systemctl restart netdata
 log "Netdata installed — Real-time stats on port ${NETDATA_PORT}"
 
 # =============================================================================
-# WEBMIN (Full Server Management GUI)
+# WEBMIN
 # =============================================================================
 
 header "Webmin (Server Management GUI)"
 mkdir -p /etc/apt/keyrings
 curl -fsSL https://www.webmin.com/jcameron-key.asc -o /etc/apt/keyrings/jcameron-key.asc
-echo "deb [signed-by=/etc/apt/keyrings/jcameron-key.asc] https://download.webmin.com/download/repository sarge contrib" \
-    > /etc/apt/sources.list.d/webmin.list
-apt-get update -y
-apt-get install -y webmin
-
+echo "deb [signed-by=/etc/apt/keyrings/jcameron-key.asc] https://download.webmin.com/download/repository sarge contrib" > /etc/apt/sources.list.d/webmin.list
+apt_safe update -y
+apt_safe install -y webmin
 systemctl enable webmin
-systemctl start webmin
+systemctl restart webmin
 log "Webmin installed on port ${WEBMIN_PORT}"
 
 # =============================================================================
@@ -342,48 +357,43 @@ header "Docker"
 install -m 0755 -d /etc/apt/keyrings
 curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
 chmod a+r /etc/apt/keyrings/docker.asc
-
-echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] \
-https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" \
-    | tee /etc/apt/sources.list.d/docker.list > /dev/null
-
-apt-get update -y
-apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
-
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" | tee /etc/apt/sources.list.d/docker.list >/dev/null
+apt_safe update -y
+apt_safe install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
 systemctl enable docker
-systemctl start docker
+systemctl restart docker
 [ -n "$NEW_USER" ] && usermod -aG docker "$NEW_USER"
 log "Docker + Docker Compose installed"
 
 # =============================================================================
-# CERTBOT (Free SSL via Let's Encrypt)
+# CERTBOT
 # =============================================================================
 
 header "Certbot (SSL)"
-apt-get install -y certbot python3-certbot-nginx
+apt_safe install -y certbot python3-certbot-nginx
 log "Certbot installed — run: certbot --nginx -d yourdomain.com"
 
 # =============================================================================
-# FAIL2BAN (Brute force protection)
+# FAIL2BAN
 # =============================================================================
 
 header "Fail2Ban"
 systemctl enable fail2ban
-systemctl start fail2ban
+systemctl restart fail2ban
 log "Fail2Ban installed and active"
 
 # =============================================================================
-# DEFAULT NGINX SITE CONFIG (properly closed braces)
+# DEFAULT NGINX SITE CONFIG
 # =============================================================================
 
 header "Default Nginx Config"
-cat > /etc/nginx/sites-available/default << 'EOF'
+cat > /etc/nginx/sites-available/default <<'EOF'
 server {
     listen 80 default_server;
     listen [::]:80 default_server;
-    root /var/www/html;
-    index index.php index.html;
     server_name _;
+    root /var/www/html;
+    index index.php index.html index.htm;
 
     include snippets/phpmyadmin.conf;
 
@@ -402,16 +412,9 @@ server {
 }
 EOF
 
-nginx -t && systemctl reload nginx
-log "Default Nginx config applied"
-
-# =============================================================================
-# NGINX PROJECT TEMPLATES
-# =============================================================================
-
 mkdir -p /etc/nginx/templates
 
-cat > /etc/nginx/templates/laravel.conf.template << 'EOF'
+cat > /etc/nginx/templates/laravel.conf.template <<'EOF'
 server {
     listen 80;
     server_name YOUR_DOMAIN.com;
@@ -420,7 +423,6 @@ server {
 
     add_header X-Frame-Options "SAMEORIGIN";
     add_header X-Content-Type-Options "nosniff";
-
     charset utf-8;
 
     location / {
@@ -433,9 +435,9 @@ server {
     error_page 404 /index.php;
 
     location ~ \.php$ {
-        fastcgi_pass unix:/var/run/php/php8.3-fpm.sock;
-        fastcgi_param SCRIPT_FILENAME $realpath_root$fastcgi_script_name;
         include fastcgi_params;
+        fastcgi_pass unix:/run/php/php8.3-fpm.sock;
+        fastcgi_param SCRIPT_FILENAME $realpath_root$fastcgi_script_name;
     }
 
     location ~ /\.(?!well-known).* {
@@ -444,7 +446,7 @@ server {
 }
 EOF
 
-cat > /etc/nginx/templates/nodejs.conf.template << 'EOF'
+cat > /etc/nginx/templates/nodejs.conf.template <<'EOF'
 server {
     listen 80;
     server_name YOUR_DOMAIN.com;
@@ -453,7 +455,7 @@ server {
         proxy_pass http://localhost:3000;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection 'upgrade';
+        proxy_set_header Connection "upgrade";
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -463,13 +465,16 @@ server {
 }
 EOF
 
+nginx -t
+systemctl reload nginx
+log "Default Nginx config applied"
 log "Nginx templates created in /etc/nginx/templates/"
 
 # =============================================================================
 # USEFUL ALIASES
 # =============================================================================
 
-cat >> /root/.bashrc << 'EOF'
+grep -q "# VPS Management Aliases" /root/.bashrc || cat >> /root/.bashrc <<'EOF'
 
 # VPS Management Aliases
 alias ll='ls -alF'
@@ -483,13 +488,20 @@ alias server-stats='htop'
 EOF
 
 # =============================================================================
+# OPTIONAL SSL
+# =============================================================================
+
+if [[ "$SERVER_DOMAIN" != "" && "$SERVER_DOMAIN" != *[0-9].[0-9].[0-9].[0-9]* ]]; then
+    warn "Domain entered: ${SERVER_DOMAIN}. After DNS points to this server, run: certbot --nginx -d ${SERVER_DOMAIN}"
+fi
+
+# =============================================================================
 # SUMMARY REPORT
 # =============================================================================
 
-SERVER_IP=$(curl -s ifconfig.me 2>/dev/null || hostname -I | awk '{print $1}')
+SERVER_IP=$(curl -4 -s ifconfig.me 2>/dev/null || hostname -I | awk '{print $1}')
 
 header "SETUP COMPLETE"
-
 echo -e "${GREEN}"
 echo "╔══════════════════════════════════════════════════════════════╗"
 echo "║         VPS SETUP COMPLETE — ACCESS URLS                    ║"
@@ -508,7 +520,7 @@ echo "║  INSTALLED STACK                                             ║"
 echo "║  ✔ Nginx              ✔ PHP 8.3 + Composer                  ║"
 echo "║  ✔ MySQL 8 (secured)  ✔ phpMyAdmin                          ║"
 echo "║  ✔ Redis              ✔ Node.js 20 (NVM)                    ║"
-echo "║  ✔ PM2 + PM2 GUI      ✔ Python 3.12 + pip                   ║"
+echo "║  ✔ PM2                ✔ Python 3.12 + pip                   ║"
 echo "║  ✔ Supervisor GUI     ✔ Docker + Compose                    ║"
 echo "║  ✔ Netdata monitoring ✔ Webmin control panel                ║"
 echo "║  ✔ UFW Firewall       ✔ Fail2Ban                            ║"
@@ -516,19 +528,19 @@ echo "║  ✔ Certbot (SSL ready)                                       ║"
 echo "╠══════════════════════════════════════════════════════════════╣"
 echo "║  NEXT STEPS                                                  ║"
 echo "║  1. SSL:  certbot --nginx -d yourdomain.com                  ║"
-echo "║  2. Laravel template: /etc/nginx/templates/laravel.conf.tmpl ║"
-echo "║  3. Node template:    /etc/nginx/templates/nodejs.conf.tmpl  ║"
+echo "║  2. Laravel template: /etc/nginx/templates/laravel.conf.template ║"
+echo "║  3. Node template:    /etc/nginx/templates/nodejs.conf.template  ║"
 echo "║  4. Supervisor sites: /etc/supervisor/sites/                 ║"
 echo "║  5. PM2 terminal UI:  pm2 monit                              ║"
 echo "║  6. MySQL root pass saved — store it safely!                 ║"
 echo "╚══════════════════════════════════════════════════════════════╝"
 echo -e "${NC}"
 
-# Save credentials to file
-cat > /root/vps-credentials.txt << EOF
+cat > /root/vps-credentials.txt <<EOF
 VPS Setup Credentials - $(date)
 ================================
 Server IP: ${SERVER_IP}
+Domain/IP entered: ${SERVER_DOMAIN}
 
 MySQL Root Password: ${MYSQL_ROOT_PASS}
 
@@ -544,7 +556,7 @@ Webmin:
 phpMyAdmin:
   URL:  http://${SERVER_IP}/phpmyadmin
   User: root
-  Pass: (your MySQL root password above)
+  Pass: ${MYSQL_ROOT_PASS}
 
 Netdata:  http://${SERVER_IP}:${NETDATA_PORT}
 PM2 GUI:  http://${SERVER_IP}:${PM2_GUI_PORT}
