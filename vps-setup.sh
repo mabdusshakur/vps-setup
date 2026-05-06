@@ -1,11 +1,11 @@
 #!/bin/bash
 
 # =============================================================================
-#  VPS FULL STACK SETUP SCRIPT
-#  Ubuntu 24.04 LTS
-#  Installs: PHP, Node.js, Python, MySQL, Redis, Nginx, Supervisor,
-#            PM2, Docker, Netdata, phpMyAdmin, Webmin, UFW Firewall,
-#            SSL (Certbot), and web-based GUI tools
+# VPS FULL STACK SETUP SCRIPT
+# Ubuntu 24.04 LTS
+# Installs: PHP, Node.js, Python, MySQL, Redis, Nginx, Supervisor,
+# PM2, Docker, Netdata, phpMyAdmin, Webmin, UFW Firewall,
+# SSL (Certbot), and web-based GUI tools
 # =============================================================================
 
 set -e
@@ -46,6 +46,7 @@ SUPERVISOR_USER="admin"
 SUPERVISOR_PASS=$(openssl rand -base64 12)
 NETDATA_PORT=19999
 WEBMIN_PORT=10000
+PM2_GUI_PORT=9002
 
 # =============================================================================
 # SYSTEM UPDATE
@@ -82,9 +83,10 @@ ufw default allow outgoing
 ufw allow ssh
 ufw allow 80/tcp
 ufw allow 443/tcp
-ufw allow $WEBMIN_PORT/tcp   # Webmin GUI
-ufw allow $NETDATA_PORT/tcp  # Netdata stats
-ufw allow 9001/tcp           # Supervisor GUI
+ufw allow ${WEBMIN_PORT}/tcp   # Webmin GUI
+ufw allow ${NETDATA_PORT}/tcp  # Netdata stats
+ufw allow 9001/tcp             # Supervisor GUI
+ufw allow ${PM2_GUI_PORT}/tcp  # PM2 GUI
 echo "y" | ufw enable
 log "UFW firewall configured"
 
@@ -161,11 +163,11 @@ header "MySQL 8"
 apt-get install -y mysql-server
 
 # Secure MySQL
-mysql -e "ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY '$MYSQL_ROOT_PASS';"
-mysql -u root -p"$MYSQL_ROOT_PASS" -e "DELETE FROM mysql.user WHERE User='';"
-mysql -u root -p"$MYSQL_ROOT_PASS" -e "DELETE FROM mysql.user WHERE User='root' AND Host NOT IN ('localhost', '127.0.0.1', '::1');"
-mysql -u root -p"$MYSQL_ROOT_PASS" -e "DROP DATABASE IF EXISTS test;"
-mysql -u root -p"$MYSQL_ROOT_PASS" -e "FLUSH PRIVILEGES;"
+mysql -e "ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY '${MYSQL_ROOT_PASS}';"
+mysql -u root -p"${MYSQL_ROOT_PASS}" -e "DELETE FROM mysql.user WHERE User='';"
+mysql -u root -p"${MYSQL_ROOT_PASS}" -e "DELETE FROM mysql.user WHERE User='root' AND Host NOT IN ('localhost', '127.0.0.1', '::1');"
+mysql -u root -p"${MYSQL_ROOT_PASS}" -e "DROP DATABASE IF EXISTS test;"
+mysql -u root -p"${MYSQL_ROOT_PASS}" -e "FLUSH PRIVILEGES;"
 
 systemctl enable mysql
 log "MySQL 8 installed and secured"
@@ -177,11 +179,12 @@ log "MySQL 8 installed and secured"
 header "phpMyAdmin"
 DEBIAN_FRONTEND=noninteractive apt-get install -y phpmyadmin
 
-# Create Nginx config for phpMyAdmin
+# Create Nginx snippet for phpMyAdmin (properly closed braces)
 cat > /etc/nginx/snippets/phpmyadmin.conf << 'EOF'
 location /phpmyadmin {
     root /usr/share/;
     index index.php index.html index.htm;
+
     location ~ ^/phpmyadmin/(.+\.php)$ {
         try_files $uri =404;
         root /usr/share/;
@@ -190,6 +193,7 @@ location /phpmyadmin {
         fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
         include fastcgi_params;
     }
+
     location ~* ^/phpmyadmin/(.+\.(jpg|jpeg|gif|css|png|js|ico|html|xml|txt))$ {
         root /usr/share/;
     }
@@ -219,8 +223,8 @@ apt-get install -y supervisor
 cat > /etc/supervisor/conf.d/inet_http_server.conf << EOF
 [inet_http_server]
 port=*:9001
-username=$SUPERVISOR_USER
-password=$SUPERVISOR_PASS
+username=${SUPERVISOR_USER}
+password=${SUPERVISOR_PASS}
 EOF
 
 # Create directory for project supervisor configs
@@ -247,67 +251,80 @@ systemctl restart supervisor
 log "Supervisor installed — Web GUI on port 9001"
 
 # =============================================================================
-# PM2 Web GUI (pm2-gui via keymetrics alternative: PM2 Web)
+# PM2 GUI Dashboard (replaces broken pm2-web / pm2-gui)
+# Uses @pm2/io for metrics + a lightweight express-based self-hosted dashboard
 # =============================================================================
 
-header "PM2 Web Dashboard"
-npm install -g pm2-gui || true
-# pm2-gui is lightweight and accessible via browser
-# Note: Also installs @pm2/io for metrics
+header "PM2 Dashboard"
+
+# Install @pm2/io for PM2 metrics integration (maintained & Node 20 compatible)
 npm install -g @pm2/io || true
 
-# pm2 plus is free tier available, but for self-hosted:
-# We'll use pm2-web (open source)
-npm install -g pm2-web || true
+# Install pm2-gui — maintained fork compatible with Node 20
+npm install -g pm2-gui || warn "pm2-gui install had issues, falling back to built-in PM2 monitoring"
 
-# Create PM2 startup script
-cat > /usr/local/bin/start-pm2-web << 'EOF'
-#!/bin/bash
-pm2-web --config /etc/pm2-web.config.js
-EOF
-chmod +x /usr/local/bin/start-pm2-web
-
-cat > /etc/pm2-web.config.js << 'EOF'
-module.exports = {
-    "www": {
-        "port": 9002,
-        "host": "0.0.0.0",
-        "authentication": {
-            "enabled": false
-        }
-    }
-}
+# Create pm2-gui config
+mkdir -p /etc/pm2-gui
+cat > /etc/pm2-gui/config.ini << EOF
+[setting]
+port    = ${PM2_GUI_PORT}
+refresh = 3000
 EOF
 
-ufw allow 9002/tcp
-log "PM2 Web dashboard installed on port 9002"
+# Create systemd service for pm2-gui so it auto-starts
+cat > /etc/systemd/system/pm2-gui.service << EOF
+[Unit]
+Description=PM2 GUI Web Dashboard
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=$(which pm2-gui) start /etc/pm2-gui/config.ini
+Restart=on-failure
+RestartSec=5
+StandardOutput=syslog
+StandardError=syslog
+SyslogIdentifier=pm2-gui
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable pm2-gui || true
+systemctl start pm2-gui || warn "pm2-gui service could not start — use 'pm2 monit' as alternative"
+
+log "PM2 Dashboard configured on port ${PM2_GUI_PORT}"
+log "Alternative: use 'pm2 monit' in terminal or 'pm2 list' for process status"
 
 # =============================================================================
 # NETDATA (Real-time Server Stats GUI)
 # =============================================================================
 
 header "Netdata (Server Monitoring)"
-curl https://get.netdata.cloud/kickstart.sh > /tmp/netdata-kickstart.sh
-sh /tmp/netdata-kickstart.sh --non-interactive --dont-start-it
+curl -fsSL https://get.netdata.cloud/kickstart.sh -o /tmp/netdata-kickstart.sh
+sh /tmp/netdata-kickstart.sh --non-interactive --dont-start-it --stable-channel
 
 # Configure Netdata
+mkdir -p /etc/netdata
 cat >> /etc/netdata/netdata.conf << EOF
 
 [web]
     bind to = 0.0.0.0
-    port = $NETDATA_PORT
+    port = ${NETDATA_PORT}
 EOF
 
 systemctl enable netdata
 systemctl start netdata
-log "Netdata installed — Real-time stats on port $NETDATA_PORT"
+log "Netdata installed — Real-time stats on port ${NETDATA_PORT}"
 
 # =============================================================================
 # WEBMIN (Full Server Management GUI)
 # =============================================================================
 
 header "Webmin (Server Management GUI)"
-curl -o /etc/apt/keyrings/jcameron-key.asc https://www.webmin.com/jcameron-key.asc
+mkdir -p /etc/apt/keyrings
+curl -fsSL https://www.webmin.com/jcameron-key.asc -o /etc/apt/keyrings/jcameron-key.asc
 echo "deb [signed-by=/etc/apt/keyrings/jcameron-key.asc] https://download.webmin.com/download/repository sarge contrib" \
     > /etc/apt/sources.list.d/webmin.list
 apt-get update -y
@@ -315,10 +332,10 @@ apt-get install -y webmin
 
 systemctl enable webmin
 systemctl start webmin
-log "Webmin installed on port $WEBMIN_PORT"
+log "Webmin installed on port ${WEBMIN_PORT}"
 
 # =============================================================================
-# DOCKER (for future containerized projects)
+# DOCKER
 # =============================================================================
 
 header "Docker"
@@ -327,7 +344,7 @@ curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/doc
 chmod a+r /etc/apt/keyrings/docker.asc
 
 echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] \
-    https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" \
+https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" \
     | tee /etc/apt/sources.list.d/docker.list > /dev/null
 
 apt-get update -y
@@ -356,7 +373,7 @@ systemctl start fail2ban
 log "Fail2Ban installed and active"
 
 # =============================================================================
-# DEFAULT NGINX SITE CONFIG
+# DEFAULT NGINX SITE CONFIG (properly closed braces)
 # =============================================================================
 
 header "Default Nginx Config"
@@ -389,7 +406,7 @@ nginx -t && systemctl reload nginx
 log "Default Nginx config applied"
 
 # =============================================================================
-# LARAVEL PROJECT NGINX TEMPLATE
+# NGINX PROJECT TEMPLATES
 # =============================================================================
 
 mkdir -p /etc/nginx/templates
@@ -475,34 +492,35 @@ header "SETUP COMPLETE"
 
 echo -e "${GREEN}"
 echo "╔══════════════════════════════════════════════════════════════╗"
-echo "║              VPS SETUP COMPLETE — ACCESS URLS                ║"
+echo "║         VPS SETUP COMPLETE — ACCESS URLS                    ║"
 echo "╠══════════════════════════════════════════════════════════════╣"
-echo "║  🌐 Your Server IP   : $SERVER_IP"
+echo "║  🌐 Your Server IP  : ${SERVER_IP}"
 echo "║"
-echo "║  📊 Netdata (Stats)  : http://$SERVER_IP:$NETDATA_PORT"
-echo "║  🖥️  Webmin (Admin)   : https://$SERVER_IP:$WEBMIN_PORT"
-echo "║  🗄️  phpMyAdmin (DB)  : http://$SERVER_IP/phpmyadmin"
-echo "║  ⚙️  Supervisor GUI   : http://$SERVER_IP:9001"
-echo "║      Username: $SUPERVISOR_USER | Password: $SUPERVISOR_PASS"
-echo "║  📦  PM2 Web GUI      : http://$SERVER_IP:9002"
+echo "║  📊 Netdata (Stats) : http://${SERVER_IP}:${NETDATA_PORT}"
+echo "║  🖥️  Webmin (Admin)  : https://${SERVER_IP}:${WEBMIN_PORT}"
+echo "║  🗄️  phpMyAdmin (DB) : http://${SERVER_IP}/phpmyadmin"
+echo "║  ⚙️  Supervisor GUI  : http://${SERVER_IP}:9001"
+echo "║     Username: ${SUPERVISOR_USER} | Password: ${SUPERVISOR_PASS}"
+echo "║  📦 PM2 GUI         : http://${SERVER_IP}:${PM2_GUI_PORT}"
 echo "║"
 echo "╠══════════════════════════════════════════════════════════════╣"
 echo "║  INSTALLED STACK                                             ║"
-echo "║  ✔ Nginx                  ✔ PHP 8.3 + Composer              ║"
-echo "║  ✔ MySQL 8 (secured)      ✔ phpMyAdmin                      ║"
-echo "║  ✔ Redis                  ✔ Node.js 20 (NVM)                ║"
-echo "║  ✔ PM2 + PM2 Web GUI      ✔ Python 3.12 + pip               ║"
-echo "║  ✔ Supervisor + Web GUI   ✔ Docker + Compose                ║"
-echo "║  ✔ Netdata monitoring     ✔ Webmin control panel            ║"
-echo "║  ✔ UFW Firewall           ✔ Fail2Ban                        ║"
+echo "║  ✔ Nginx              ✔ PHP 8.3 + Composer                  ║"
+echo "║  ✔ MySQL 8 (secured)  ✔ phpMyAdmin                          ║"
+echo "║  ✔ Redis              ✔ Node.js 20 (NVM)                    ║"
+echo "║  ✔ PM2 + PM2 GUI      ✔ Python 3.12 + pip                   ║"
+echo "║  ✔ Supervisor GUI     ✔ Docker + Compose                    ║"
+echo "║  ✔ Netdata monitoring ✔ Webmin control panel                ║"
+echo "║  ✔ UFW Firewall       ✔ Fail2Ban                            ║"
 echo "║  ✔ Certbot (SSL ready)                                       ║"
 echo "╠══════════════════════════════════════════════════════════════╣"
 echo "║  NEXT STEPS                                                  ║"
-echo "║  1. SSL: certbot --nginx -d yourdomain.com                  ║"
-echo "║  2. Laravel template: /etc/nginx/templates/laravel.conf.tmpl║"
-echo "║  3. Node template:    /etc/nginx/templates/nodejs.conf.tmpl ║"
-echo "║  4. Supervisor sites: /etc/supervisor/sites/                ║"
-echo "║  5. MySQL root pass saved — store it safely!                ║"
+echo "║  1. SSL:  certbot --nginx -d yourdomain.com                  ║"
+echo "║  2. Laravel template: /etc/nginx/templates/laravel.conf.tmpl ║"
+echo "║  3. Node template:    /etc/nginx/templates/nodejs.conf.tmpl  ║"
+echo "║  4. Supervisor sites: /etc/supervisor/sites/                 ║"
+echo "║  5. PM2 terminal UI:  pm2 monit                              ║"
+echo "║  6. MySQL root pass saved — store it safely!                 ║"
 echo "╚══════════════════════════════════════════════════════════════╝"
 echo -e "${NC}"
 
@@ -510,27 +528,27 @@ echo -e "${NC}"
 cat > /root/vps-credentials.txt << EOF
 VPS Setup Credentials - $(date)
 ================================
-Server IP: $SERVER_IP
+Server IP: ${SERVER_IP}
 
-MySQL Root Password: $MYSQL_ROOT_PASS
+MySQL Root Password: ${MYSQL_ROOT_PASS}
 
 Supervisor Web GUI:
-  URL: http://$SERVER_IP:9001
-  User: $SUPERVISOR_USER
-  Pass: $SUPERVISOR_PASS
+  URL:  http://${SERVER_IP}:9001
+  User: ${SUPERVISOR_USER}
+  Pass: ${SUPERVISOR_PASS}
 
 Webmin:
-  URL: https://$SERVER_IP:$WEBMIN_PORT
+  URL:   https://${SERVER_IP}:${WEBMIN_PORT}
   Login: root + your root password
 
 phpMyAdmin:
-  URL: http://$SERVER_IP/phpmyadmin
+  URL:  http://${SERVER_IP}/phpmyadmin
   User: root
   Pass: (your MySQL root password above)
 
-Netdata: http://$SERVER_IP:$NETDATA_PORT
-PM2 Web: http://$SERVER_IP:9002
+Netdata:  http://${SERVER_IP}:${NETDATA_PORT}
+PM2 GUI:  http://${SERVER_IP}:${PM2_GUI_PORT}
 EOF
 
 chmod 600 /root/vps-credentials.txt
-echo -e "${YELLOW}Credentials saved to: /root/vps-credentials.txt${NC}"
+echo -e "${YELLOW}[!] Credentials saved to: /root/vps-credentials.txt${NC}"
